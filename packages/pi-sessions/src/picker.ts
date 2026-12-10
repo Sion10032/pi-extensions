@@ -6,19 +6,23 @@
  * restores anything itself. Every action goes through the callbacks in
  * `SessionPickerProps`, so the command layer owns loading, moving files and
  * switching sessions.
+ *
+ * Rows, header, hints, search and the viewport are rendered by `ListView` from
+ * `@sion10032/pi-ui-kit`; this adapter only maps state to display rows and
+ * claims the custom keys before the list sees them.
  */
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	Input,
 	matchesKey,
 	truncateToWidth,
-	visibleWidth,
 	type Component,
 	type KeyId,
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
+import { ListView, type ListHint, type ListRow } from "@sion10032/pi-ui-kit";
 
 import { displayTitle, relativeTime } from "./paths.ts";
 import { hasName } from "./search.ts";
@@ -40,8 +44,6 @@ const MAX_VISIBLE = 10;
 const ROW_EXPAND_KEYS:
 	| { collapse: KeyId; expand: KeyId; whenSearchEmpty?: boolean }
 	| undefined = undefined;
-
-const FOOTER_LINE = "ctrl+e mode · ctrl+a archive · enter resume · esc cancel";
 
 /** A pending archive or delete action, waiting for Enter to confirm. */
 type Confirmation =
@@ -85,30 +87,6 @@ export interface SessionPickerProps {
 	onReload?(scope: Scope): void;
 }
 
-/** The tree prefix `TreeRow` describes, copied from the native session list. */
-function treePrefix(row: TreeRow): string {
-	if (row.depth === 0) return "";
-	const parts = row.ancestorContinues.map((continues) => (continues ? "│  " : "   "));
-	const branch = row.isLast ? "└─ " : "├─ ";
-	return parts.join("") + branch;
-}
-
-/**
- * Truncate plain text without emitting ANSI resets. `truncateToWidth` closes
- * its output with a full reset, which would clear the selected row's
- * background before the right-side metadata; titles are plain text anyway.
- */
-function truncatePlain(text: string, maxWidth: number): string {
-	if (maxWidth <= 0) return "";
-	if (visibleWidth(text) <= maxWidth) return text;
-	let result = "";
-	for (const char of text) {
-		if (visibleWidth(result + char) > maxWidth - 1) break;
-		result += char;
-	}
-	return `${result}…`;
-}
-
 function expansionLabel(state: PickerState): string {
 	if (state.expansionMode === "collapsed") return "Collapsed";
 	if (state.expansionMode === "children") return "Children";
@@ -131,23 +109,87 @@ function sortLabel(state: PickerState): string {
 	return "Relevance";
 }
 
+/** The stable row identity: the session file path never changes per record. */
+function rowKey(row: TreeRow): string {
+	return row.record.info.path;
+}
+
 export class SessionPicker implements Component {
 	private readonly props: SessionPickerProps;
-	private readonly input: Input;
+	private readonly list: ListView;
 	/** Set while `ctrl+a` waits for Enter on a parent with children. */
 	private confirming: Confirmation | undefined;
 	/** Set while `ctrl+r` edits the selected session's name. */
 	private rename: { record: SessionRecord; input: Input } | undefined;
-	/** Rows rendered last, for mapping a click's row back to the selection. */
-	private visibleRows: TreeRow[] = [];
-	/** First rendered line of the session list; header and filter precede it. */
-	private rowsTop = 0;
-	/** Index of the selection inside `visibleRows`, or -1 when off-screen. */
-	private selectedVisibleIndex = -1;
+	/** Last render width, so the loading and prompt lines truncate like before. */
+	private renderWidth = 80;
 
 	constructor(props: SessionPickerProps) {
 		this.props = props;
-		this.input = new Input({ prompt: "> " });
+		const { state } = props;
+		this.list = new ListView({
+			theme: props.theme,
+			tui: props.tui,
+			keybindings: props.keybindings,
+			title: () => `Sessions (${scopeLabel(state)})`,
+			right: () => {
+				const scope = state.scope === "current"
+					? `${props.theme.fg("accent", "◉ Current Folder")}${props.theme.fg("muted", " | ○ All")}`
+					: `${props.theme.fg("muted", "○ Current Folder | ")}${props.theme.fg("accent", "◉ All")}`;
+				const name = `${props.theme.fg("muted", "Name: ")}${props.theme.fg("accent", state.namedOnly ? "Named" : "All")}`;
+				const sort = `${props.theme.fg("muted", "Sort: ")}${props.theme.fg("accent", sortLabel(state))}`;
+				const expand = `${props.theme.fg("muted", "Expand: ")}${props.theme.fg("accent", expansionLabel(state))}`;
+				const filter = `${props.theme.fg("muted", "Filter: ")}${props.theme.fg("accent", archiveFilterLabel(state))}`;
+				return `${scope}  ${expand}  ${name}  ${sort}  ${filter}`;
+			},
+			hints: () => this.hints(),
+			prompt: () => this.confirming === undefined
+				? []
+				: [
+					props.theme.fg("error", truncateToWidth(this.confirmationPrompt(), this.renderWidth, "…")),
+					// The old header kept a blank line between the prompt and the search.
+					"",
+				],
+			rows: () => state.rows().map((row): ListRow => {
+				const { info } = row.record;
+				const rightParts: string[] = [];
+				if (row.record.archived) rightParts.push("[archived]");
+				if (state.showPath) rightParts.unshift(info.path);
+				rightParts.push(String(info.messageCount));
+				rightParts.push(relativeTime(row.record.archived ? row.record.archiveDate : info.modified));
+				return {
+					key: rowKey(row),
+					label: displayTitle(info),
+					color: state.isCurrent(row.record) ? "accent" : hasName(info) ? "warning" : undefined,
+					badge: row.descendantCount > 0 ? `↳${row.descendantCount}` : undefined,
+					right: rightParts,
+					depth: row.depth,
+					isLast: row.isLast,
+					ancestorContinues: row.ancestorContinues,
+				};
+			}),
+			selectedKey: () => {
+				const row = state.selectedRow();
+				return row === undefined ? undefined : rowKey(row);
+			},
+			onMove: (delta) => state.move(delta),
+			onOpen: (row) => {
+				const record = state.rows().find((candidate) => rowKey(candidate) === row.key)?.record;
+				if (record !== undefined) props.onResume(record);
+			},
+			onCancel: () => props.onCancel(),
+			search: {
+				query: () => state.query,
+				onChange: (query) => state.setQuery(query),
+			},
+			afterSearch: () => [
+				state.loading
+					? props.theme.fg("dim", truncateToWidth(`  ${this.loadingText()}`, this.renderWidth, "…"))
+					: "",
+			],
+			emptyText: () => this.emptyText(),
+			maxVisible: MAX_VISIBLE,
+		});
 	}
 
 	handleInput(data: string): void {
@@ -184,7 +226,7 @@ export class SessionPicker implements Component {
 			return;
 		}
 
-		// Claim the custom control keys before `Input` sees them. `matchesKey`
+		// Claim the custom control keys before the list sees them. `matchesKey`
 		// covers both legacy control bytes and the Kitty keyboard protocol's
 		// CSI-u sequences, so ctrl+e/ctrl+a work in terminals that negotiate it.
 		if (matchesKey(data, "ctrl+t")) {
@@ -213,7 +255,7 @@ export class SessionPicker implements Component {
 		if (
 			this.props.onDelete !== undefined
 			&& kb.matches(data, "app.session.deleteNoninvasive")
-			&& this.input.getValue().length === 0
+			&& state.query.length === 0
 		) {
 			this.deleteSelected();
 			tui.requestRender();
@@ -263,7 +305,7 @@ export class SessionPicker implements Component {
 		// Per-row expand/collapse is intentionally unbound until a dedicated key
 		// pair is chosen; the handler and PickerState methods stay in place.
 		if (ROW_EXPAND_KEYS !== undefined) {
-			const searchEmpty = this.input.getValue().length === 0;
+			const searchEmpty = state.query.length === 0;
 			if (!ROW_EXPAND_KEYS.whenSearchEmpty || searchEmpty) {
 				if (matchesKey(data, ROW_EXPAND_KEYS.expand)) {
 					state.setSelectedExpanded(true);
@@ -278,48 +320,18 @@ export class SessionPicker implements Component {
 			}
 		}
 
-		if (kb.matches(data, "tui.select.up")) {
-			state.move(-1);
-		} else if (kb.matches(data, "tui.select.down")) {
-			state.move(1);
-		} else if (kb.matches(data, "tui.select.pageUp")) {
-			state.move(-MAX_VISIBLE);
-		} else if (kb.matches(data, "tui.select.pageDown")) {
-			state.move(MAX_VISIBLE);
-		} else if (kb.matches(data, "tui.select.confirm")) {
-			const row = state.selectedRow();
-			if (row !== undefined) this.props.onResume(row.record);
-			return;
-		} else if (kb.matches(data, "tui.select.cancel")) {
-			this.props.onCancel();
-			return;
-		} else {
-			this.input.handleInput(data);
-			state.setQuery(this.input.getValue());
-		}
-		tui.requestRender();
+		// Navigation, search, confirm and cancel belong to the kit.
+		this.list.handleInput(data);
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		if (event.type === "wheel") {
-			const delta = event.wheelDelta ?? 0;
-			if (delta === 0) return undefined;
-			this.props.state.move(delta);
-			return { handled: true, render: true };
-		}
-		if ((event.type === "press" || event.type === "click") && event.button === "left") {
-			const offset = event.y - this.rowsTop;
-			if (offset < 0 || offset >= this.visibleRows.length) return undefined;
-			if (this.selectedVisibleIndex < 0) return undefined;
-			this.props.state.move(offset - this.selectedVisibleIndex);
-			return { handled: true, render: true };
-		}
-		return undefined;
+		return this.list.handleMouse(event);
 	}
 
 	render(width: number): string[] {
 		const safeWidth = Math.max(1, width);
-		const { state, theme } = this.props;
+		this.renderWidth = safeWidth;
+		const { theme } = this.props;
 		if (this.rename !== undefined) {
 			return [
 				theme.bold("Rename Session"),
@@ -329,52 +341,7 @@ export class SessionPicker implements Component {
 				"",
 			];
 		}
-		const lines = [...this.renderHeader(safeWidth), ...this.input.render(safeWidth)];
-		lines.push(this.props.state.loading
-			? theme.fg("dim", truncateToWidth(`  ${this.loadingText()}`, safeWidth, "…"))
-			: "");
-
-		const rows = state.rows();
-		// `selectedRow()` re-anchors the selection after a filter change; calling
-		// it here (not once per row) keeps that work to a single extra pass.
-		const selected = state.selectedRow();
-		const selectedIndex = selected === undefined
-			? -1
-			: rows.findIndex((row) => row.record === selected.record);
-		const start = Math.max(0, Math.min(
-			selectedIndex - Math.floor(MAX_VISIBLE / 2),
-			rows.length - MAX_VISIBLE,
-		));
-		const end = Math.min(start + MAX_VISIBLE, rows.length);
-		this.rowsTop = lines.length;
-		this.visibleRows = rows.slice(start, end);
-		this.selectedVisibleIndex = selectedIndex >= start && selectedIndex < end
-			? selectedIndex - start
-			: -1;
-
-		if (rows.length > 0) {
-			for (const [offset, row] of this.visibleRows.entries()) {
-				lines.push(this.renderRow(row, selectedIndex === start + offset, safeWidth));
-			}
-			if (start > 0 || end < rows.length) {
-				const position = selectedIndex >= 0
-					? `${selectedIndex + 1}/${rows.length}`
-					: `${rows.length} sessions`;
-				lines.push(theme.fg("dim", truncateToWidth(`  (${position})`, safeWidth, "")));
-			}
-		} else if (!state.loading) {
-			const empty = this.props.state.query.trim() !== ""
-				|| state.archiveFilter !== "active"
-				|| state.namedOnly
-				? "No sessions match the current filter."
-				: state.scope === "current"
-					? "No sessions in current folder. Press Tab to view all."
-					: "No sessions found.";
-			lines.push(theme.fg("dim", truncateToWidth(`  ${empty}`, safeWidth, "…")));
-		}
-
-		lines.push("");
-		return lines;
+		return this.list.render(safeWidth);
 	}
 
 	private loadingText(): string {
@@ -387,12 +354,47 @@ export class SessionPicker implements Component {
 		return `${label}…${progress}`;
 	}
 
+	private emptyText(): string {
+		const { state } = this.props;
+		if (state.loading) return "";
+		return state.query.trim() !== ""
+			|| state.archiveFilter !== "active"
+			|| state.namedOnly
+			? "No sessions match the current filter."
+			: state.scope === "current"
+				? "No sessions in current folder. Press Tab to view all."
+				: "No sessions found.";
+	}
+
+	private hints(): ListHint[][] {
+		const { state } = this.props;
+		if (this.confirming !== undefined) return [];
+		// `ListView` styles each key dim and each label muted.
+		return [
+			[
+				{ key: "tab", label: "scope" },
+				{ key: "re:<pattern>", label: 'regex · "phrase" exact' },
+			],
+			// Browsing keys and action keys each get a line: one combined line no
+			// longer fits 80 columns once rename and delete are listed.
+			[
+				{ key: "ctrl+e", label: "mode" },
+				{ key: "ctrl+t", label: "filter" },
+				{ key: "ctrl+s", label: "sort" },
+				{ key: "ctrl+n", label: "named" },
+				{ key: "ctrl+p", label: `path (${state.showPath ? "on" : "off"})` },
+			],
+			[
+				{ key: "ctrl+a", label: "archive" },
+				{ key: "ctrl+r", label: "rename" },
+				{ key: "ctrl+d", label: "delete" },
+			],
+		];
+	}
+
 	invalidate(): void {
-		this.input.invalidate();
-		this.visibleRows = [];
-		this.selectedVisibleIndex = -1;
-		this.rowsTop = 0;
-		this.props.tui.requestRender();
+		this.rename?.input.invalidate();
+		this.list.invalidate();
 	}
 
 	/** `ctrl+a`: every archive/unarchive action asks for confirmation first. */
@@ -440,87 +442,5 @@ export class SessionPicker implements Component {
 		const verb = action === "unarchive" ? "Unarchive" : "Archive";
 		const scope = children > 0 ? ` this session and ${children} child sessions?` : " this session?";
 		return `${verb}${scope} enter confirm · esc/ctrl+c cancel`;
-	}
-
-	private renderHeader(width: number): string[] {
-		const { state, theme } = this.props;
-		const title = theme.bold(`Sessions (${scopeLabel(state)})`);
-		const scope = state.scope === "current"
-			? `${theme.fg("accent", "◉ Current Folder")}${theme.fg("muted", " | ○ All")}`
-			: `${theme.fg("muted", "○ Current Folder | ")}${theme.fg("accent", "◉ All")}`;
-		const name = `${theme.fg("muted", "Name: ")}${theme.fg("accent", state.namedOnly ? "Named" : "All")}`;
-		const sort = `${theme.fg("muted", "Sort: ")}${theme.fg("accent", sortLabel(state))}`;
-		const expand = `${theme.fg("muted", "Expand: ")}${theme.fg("accent", expansionLabel(state))}`;
-		const filter = `${theme.fg("muted", "Filter: ")}${theme.fg("accent", archiveFilterLabel(state))}`;
-		// Keep at least a title stub: the filter row is wide at 80 columns.
-		const right = truncateToWidth(`${scope}  ${expand}  ${name}  ${sort}  ${filter}`, Math.max(0, width - 22), "");
-		const availableLeft = Math.max(0, width - visibleWidth(right) - 1);
-		const left = truncateToWidth(title, availableLeft, "");
-		const spacing = Math.max(0, width - visibleWidth(left) - visibleWidth(right));
-		const titleLine = `${left}${" ".repeat(spacing)}${right}`;
-
-		if (this.confirming !== undefined) {
-			return [
-				titleLine,
-				theme.fg("error", truncateToWidth(this.confirmationPrompt(), width, "…")),
-				"",
-			];
-		}
-
-		const sep = theme.fg("muted", " · ");
-		// Match the native picker: dim key names, muted descriptions.
-		const keyHint = (key: string, label: string): string =>
-			`${theme.fg("dim", key)} ${theme.fg("muted", label)}`;
-		const hint1 = `${keyHint("tab", "scope")}${sep}${theme.fg("muted", 're:<pattern> regex · "phrase" exact')}`;
-		// Browsing keys and action keys each get a line: one combined line no
-		// longer fits 80 columns once rename and delete are listed.
-		const hint2 = [
-			keyHint("ctrl+e", "mode"),
-			keyHint("ctrl+t", "filter"),
-			keyHint("ctrl+s", "sort"),
-			keyHint("ctrl+n", "named"),
-			keyHint("ctrl+p", `path (${state.showPath ? "on" : "off"})`),
-		].join(sep);
-		const hint3 = [
-			keyHint("ctrl+a", "archive"),
-			keyHint("ctrl+r", "rename"),
-			keyHint("ctrl+d", "delete"),
-		].join(sep);
-		return [
-			titleLine,
-			truncateToWidth(hint1, width, "…"),
-			truncateToWidth(hint2, width, "…"),
-			truncateToWidth(hint3, width, "…"),
-		];
-	}
-
-	private renderRow(row: TreeRow, selected: boolean, width: number): string {
-		const { state, theme } = this.props;
-		const { info } = row.record;
-		const cursor = selected ? theme.fg("accent", "› ") : "  ";
-		const prefix = theme.fg("dim", treePrefix(row));
-
-		// The `↳N` badge sits right after the message, like a suffix; the right
-		// column keeps the message count and age.
-		const badge = row.descendantCount > 0 ? ` ↳${row.descendantCount}` : "";
-		const rightParts: string[] = [];
-		if (row.record.archived) rightParts.push("[archived]");
-		if (state.showPath) rightParts.unshift(info.path);
-		rightParts.push(String(info.messageCount));
-		rightParts.push(relativeTime(row.record.archived ? row.record.archiveDate : info.modified));
-		const right = theme.fg("dim", rightParts.join("  "));
-
-		const leftWidth = visibleWidth(cursor) + visibleWidth(prefix);
-		const available = Math.max(10, width - leftWidth - visibleWidth(right) - 2 - visibleWidth(badge));
-		let message = truncatePlain(displayTitle(info), available);
-		const color = state.isCurrent(row.record) ? "accent" : hasName(info) ? "warning" : undefined;
-		if (color !== undefined) message = theme.fg(color, message);
-		if (selected) message = theme.bold(message);
-
-		const left = `${cursor}${prefix}${message}${theme.fg("dim", badge)}`;
-		const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right));
-		let line = `${left}${" ".repeat(gap)}${right}`;
-		if (selected) line = theme.bg("selectedBg", line);
-		return truncateToWidth(line, width);
 	}
 }
