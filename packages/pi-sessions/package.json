@@ -13,6 +13,9 @@
 	"engines": { "node": ">=22.19" },
 	"files": ["src", "THIRD_PARTY_NOTICES.md"],
 	"pi": { "extensions": ["./src/index.ts"] },
+	"dependencies": {
+		"@sion10032/pi-ui-kit": "^0.1.0"
+	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",
 		"@earendil-works/pi-tui": "*",
