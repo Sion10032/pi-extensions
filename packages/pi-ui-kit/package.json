@@ -1,0 +1,21 @@
+{
+	"name": "@sion10032/pi-ui-kit",
+	"version": "0.1.0",
+	"description": "Reusable TUI list components for pi extensions",
+	"keywords": ["pi-package", "pi-extension", "tui"],
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Sion10032/pi-extensions.git",
+		"directory": "packages/pi-ui-kit"
+	},
+	"type": "module",
+	"engines": { "node": ">=22.19" },
+	"files": ["src"],
+	"exports": { ".": "./src/index.ts" },
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"publishConfig": { "access": "public" }
+}
